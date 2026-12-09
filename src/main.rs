@@ -830,9 +830,9 @@ fn icon_row(icon: gtk::Image, label: &str) -> gtk::ListBoxRow {
 }
 
 fn build_window(app: &gtk::Application) {
-    // Running `al` while it's already open just focuses the existing box.
+    // Running `al` while it's already open closes it, so one keybinding toggles it.
     if let Some(window) = app.active_window() {
-        window.present();
+        window.close();
         return;
     }
 
