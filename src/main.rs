@@ -1,14 +1,52 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gtk::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{gdk, gio, glib};
 use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 
 const APP_ID: &str = "dev.anas.anaslauncher";
 
+/// Two presses of `j`/`k` closer together than this type the letter instead of navigating.
+const DOUBLE_TAP_US: i64 = 250_000;
+
 const CSS: &str = "
 window {
-    background-color: #1e1e2e;
-    border: 1px solid #45475a;
+    background-color: #0d0d0d;
+    color: #ffffff;
+    border: 1px solid #2a2a2a;
     border-radius: 12px;
+}
+window * {
+    color: #ffffff;
+}
+scrolledwindow, viewport, list, list row, revealer {
+    background: transparent;
+}
+entry {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    font-size: 18px;
+    padding: 12px 16px;
+}
+entry image {
+    color: #888888;
+}
+separator {
+    background-color: #2a2a2a;
+}
+list {
+    padding: 6px 0;
+}
+list row {
+    padding: 6px 10px;
+    margin: 0 6px;
+    border-radius: 8px;
+}
+list row:selected {
+    background-color: #262626;
 }
 ";
 
@@ -27,6 +65,144 @@ fn load_css() {
         &provider,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
+}
+
+struct Launcher {
+    window: gtk::ApplicationWindow,
+    entry: gtk::SearchEntry,
+    /// Holds the search box; hidden until something is typed.
+    search_bar: gtk::Revealer,
+    list: gtk::ListBox,
+    scroller: gtk::ScrolledWindow,
+    entries: Vec<(gio::AppInfo, gtk::ListBoxRow)>,
+    /// Last `j`/`k` press and when it happened, for double-tap detection.
+    last_tap: Cell<Option<(gdk::Key, i64)>>,
+    /// Key currently held down; further presses of it are key repeat, not taps.
+    held: Cell<Option<gdk::Key>>,
+}
+
+impl Launcher {
+    fn visible_rows(&self) -> Vec<&gtk::ListBoxRow> {
+        self.entries
+            .iter()
+            .map(|(_, row)| row)
+            .filter(|row| row.is_visible())
+            .collect()
+    }
+
+    fn apply_filter(&self) {
+        let query = self.entry.text().to_lowercase();
+        for (app, row) in &self.entries {
+            row.set_visible(app.display_name().to_lowercase().contains(&query));
+        }
+        match self.visible_rows().first() {
+            Some(row) => self.select(row),
+            None => self.list.unselect_all(),
+        }
+    }
+
+    fn select(&self, row: &gtk::ListBoxRow) {
+        self.list.select_row(Some(row));
+        // Keep the selection in view without moving focus away from the search box.
+        let adj = self.scroller.vadjustment();
+        if let Some(bounds) = row.compute_bounds(&self.list) {
+            let (top, bottom) = (bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
+            if top < adj.value() {
+                adj.set_value(top);
+            } else if bottom > adj.value() + adj.page_size() {
+                adj.set_value(bottom - adj.page_size());
+            }
+        }
+    }
+
+    fn move_selection(&self, delta: isize) {
+        let rows = self.visible_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let current = self
+            .list
+            .selected_row()
+            .and_then(|sel| rows.iter().position(|row| **row == sel));
+        let next = match current {
+            Some(i) => (i as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.select(rows[next]);
+    }
+
+    fn search_focused(&self) -> bool {
+        gtk::prelude::GtkWindowExt::focus(&self.window)
+            .is_some_and(|w| w.is_ancestor(&self.entry))
+    }
+
+    /// Types into the search box, revealing it first if it's hidden.
+    fn type_char(&self, c: &str) {
+        if !self.search_bar.reveals_child() {
+            self.search_bar.set_reveal_child(true);
+            self.entry.grab_focus();
+        }
+        self.entry.delete_selection();
+        let mut pos = self.entry.position();
+        self.entry.insert_text(c, &mut pos);
+        self.entry.set_position(pos);
+    }
+
+    /// `j`/`k` navigate; a quick double tap types the letter instead.
+    fn nav_key(&self, key: gdk::Key, letter: &str, delta: isize) {
+        if self.held.get() == Some(key) {
+            self.move_selection(delta);
+            return;
+        }
+        self.held.set(Some(key));
+
+        let now = glib::monotonic_time();
+        match self.last_tap.get() {
+            Some((prev, at)) if prev == key && now - at < DOUBLE_TAP_US => {
+                self.last_tap.set(None);
+                self.type_char(letter);
+            }
+            _ => {
+                self.last_tap.set(Some((key, now)));
+                self.move_selection(delta);
+            }
+        }
+    }
+
+    fn launch_selected(&self) {
+        let Some(selected) = self.list.selected_row() else {
+            return;
+        };
+        let Some((app, _)) = self.entries.iter().find(|(_, row)| *row == selected) else {
+            return;
+        };
+        let ctx = WidgetExt::display(&self.window).app_launch_context();
+        if let Err(err) = app.launch(&[], Some(&ctx)) {
+            eprintln!("al: failed to launch {}: {err}", app.display_name());
+        }
+        self.window.close();
+    }
+}
+
+fn load_apps() -> Vec<gio::AppInfo> {
+    let mut apps: Vec<_> = gio::AppInfo::all()
+        .into_iter()
+        .filter(|app| app.should_show())
+        .collect();
+    apps.sort_by_cached_key(|app| app.display_name().to_lowercase());
+    apps
+}
+
+fn app_row(app: &gio::AppInfo) -> gtk::ListBoxRow {
+    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let icon = match app.icon() {
+        Some(icon) => gtk::Image::from_gicon(&icon),
+        None => gtk::Image::from_icon_name("application-x-executable"),
+    };
+    icon.set_pixel_size(32);
+    hbox.append(&icon);
+    hbox.append(&gtk::Label::new(Some(&app.display_name())));
+    gtk::ListBoxRow::builder().child(&hbox).build()
 }
 
 fn build_window(app: &gtk::Application) {
@@ -50,17 +226,103 @@ fn build_window(app: &gtk::Application) {
     window.set_keyboard_mode(KeyboardMode::Exclusive);
     window.set_namespace(Some("anaslauncher"));
 
+    let entry = gtk::SearchEntry::builder()
+        .placeholder_text("Search apps…")
+        .build();
+    let list = gtk::ListBox::new();
+    list.set_selection_mode(gtk::SelectionMode::Single);
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&list)
+        .build();
+
+    let entries: Vec<_> = load_apps()
+        .into_iter()
+        .map(|app| {
+            let row = app_row(&app);
+            list.append(&row);
+            (app, row)
+        })
+        .collect();
+
+    let search_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    search_box.append(&entry);
+    search_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let search_bar = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .transition_duration(180)
+        .child(&search_box)
+        .build();
+
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    vbox.append(&search_bar);
+    vbox.append(&scroller);
+    window.set_child(Some(&vbox));
+
+    let launcher = Rc::new(Launcher {
+        window: window.clone(),
+        entry: entry.clone(),
+        search_bar,
+        list: list.clone(),
+        scroller,
+        entries,
+        last_tap: Cell::new(None),
+        held: Cell::new(None),
+    });
+    launcher.apply_filter();
+
+    let l = launcher.clone();
+    entry.connect_changed(move |entry| {
+        // Slide the search box back up once the query is cleared.
+        if entry.text().is_empty() {
+            l.search_bar.set_reveal_child(false);
+        }
+        l.apply_filter();
+    });
+
+    let l = launcher.clone();
+    list.connect_row_activated(move |list, row| {
+        list.select_row(Some(row));
+        l.launch_selected();
+    });
+
+    // Capture phase so we see keys before the search entry does; anything we
+    // don't handle falls through to the entry and gets typed.
     let keys = gtk::EventControllerKey::new();
-    let win = window.clone();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape {
-            win.close();
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let l = launcher.clone();
+    keys.connect_key_pressed(move |_, key, _, state| {
+        let modified = state.intersects(
+            gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK,
+        );
+        match key {
+            gdk::Key::Escape => l.window.close(),
+            gdk::Key::Return | gdk::Key::KP_Enter => l.launch_selected(),
+            gdk::Key::Down => l.move_selection(1),
+            gdk::Key::Up => l.move_selection(-1),
+            gdk::Key::j if !modified => l.nav_key(key, "j", 1),
+            gdk::Key::k if !modified => l.nav_key(key, "k", -1),
+            // The hidden search box can't take focus, so the first character
+            // is typed by hand; after that the focused entry handles typing.
+            _ if !modified && !l.search_focused() => match key.to_unicode() {
+                Some(c) if !c.is_control() => l.type_char(c.encode_utf8(&mut [0; 4])),
+                _ => return glib::Propagation::Proceed,
+            },
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    let l = launcher.clone();
+    keys.connect_key_released(move |_, key, _, _| {
+        if l.held.get() == Some(key) {
+            l.held.set(None);
         }
     });
     window.add_controller(keys);
+
 
     window.present();
 }
