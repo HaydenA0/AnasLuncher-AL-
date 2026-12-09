@@ -17,15 +17,19 @@ const APP_ID: &str = "dev.anas.anaslauncher";
 /// Two presses of `v` closer together than this open the clipboard instead of typing.
 const DOUBLE_TAP_US: i64 = 250_000;
 
+/// Frosted glass: a dark translucent tint over what's behind the box. SwayFX
+/// does the blur (`layer_effects "anaslauncher" "blur enable; ..."`) and the
+/// contrast boost (`blur_contrast`).
 const CSS: &str = "
 window {
-    background-color: #0d0d0d;
+    background-color: rgba(0, 0, 0, 0.38);
     color: #ffffff;
-    border: 1px solid #2a2a2a;
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 12px;
 }
 window * {
     color: #ffffff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 scrolledwindow, viewport, list, list row, revealer {
     background: transparent;
@@ -39,7 +43,7 @@ entry {
     padding: 12px 16px;
 }
 separator {
-    background-color: #2a2a2a;
+    background-color: rgba(255, 255, 255, 0.10);
 }
 list {
     padding: 6px 0;
@@ -50,14 +54,14 @@ list row {
     border-radius: 8px;
 }
 label.setting-value {
-    color: #888888;
+    color: rgba(255, 255, 255, 0.65);
 }
 label.placeholder {
-    color: #888888;
+    color: rgba(255, 255, 255, 0.65);
     padding: 24px;
 }
 list row:selected {
-    background-color: #262626;
+    background-color: rgba(255, 255, 255, 0.14);
 }
 ";
 
