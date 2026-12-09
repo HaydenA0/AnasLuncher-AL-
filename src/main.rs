@@ -63,6 +63,12 @@ label.placeholder {
     color: rgba(255, 255, 255, 0.65);
     padding: 24px;
 }
+.preview {
+    padding: 16px;
+}
+label.preview-message {
+    color: rgba(255, 255, 255, 0.65);
+}
 list row:selected {
     background-color: rgba(255, 255, 255, 0.14);
 }
@@ -353,6 +359,13 @@ fn system_font_size() -> u32 {
         .map_or(11, |size| size as u32)
 }
 
+/// Size of the launcher box; the clipboard view adds a preview pane as wide again.
+const WIDTH: i32 = 700;
+const HEIGHT: i32 = 420;
+
+/// Preview text is cut off after this many characters, to keep huge pastes snappy.
+const PREVIEW_TEXT_LIMIT: usize = 20_000;
+
 /// Smallest and largest font size the arrow keys go to.
 const FONT_SIZES: (u32, u32) = (6, 40);
 
@@ -410,6 +423,149 @@ enum View {
     Fonts,
 }
 
+/// What the clipboard preview pane shows for one entry.
+#[derive(Clone)]
+enum Preview {
+    Image(gdk::Texture),
+    Text(String),
+    /// Couldn't be shown (e.g. non-image binary data); the message says why.
+    Message(String),
+}
+
+/// The right-hand pane of the clipboard view: the full image or text of the
+/// entry under the cursor. Entries are decoded off the main thread and cached
+/// until the launcher hides, so moving through the list stays smooth.
+#[derive(Clone)]
+struct PreviewPane {
+    root: gtk::Box,
+    stack: gtk::Stack,
+    picture: gtk::Picture,
+    text: gtk::Label,
+    message: gtk::Label,
+    /// Bumped on every request so a slow decode can't overwrite a newer one.
+    generation: Rc<Cell<u64>>,
+    cache: Rc<RefCell<HashMap<String, Preview>>>,
+}
+
+impl PreviewPane {
+    fn new() -> Self {
+        // Scrolled windows that don't propagate their child's size keep a big
+        // image or long text from stretching the launcher.
+        let bounded = |child: &gtk::Widget| {
+            gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vscrollbar_policy(gtk::PolicyType::External)
+                .hexpand(true)
+                .vexpand(true)
+                .child(child)
+                .build()
+        };
+        let picture = gtk::Picture::builder()
+            .content_fit(gtk::ContentFit::Contain)
+            .can_shrink(true)
+            .build();
+        let text = gtk::Label::builder()
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .xalign(0.0)
+            .yalign(0.0)
+            .build();
+        let message = gtk::Label::new(None);
+        message.add_css_class("preview-message");
+
+        let stack = gtk::Stack::new();
+        stack.add_named(&bounded(picture.upcast_ref()), Some("image"));
+        stack.add_named(&bounded(text.upcast_ref()), Some("text"));
+        stack.add_named(&message, Some("message"));
+
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        root.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        stack.add_css_class("preview");
+        stack.set_size_request(WIDTH, -1);
+        root.append(&stack);
+        root.set_visible(false);
+
+        Self {
+            root,
+            stack,
+            picture,
+            text,
+            message,
+            generation: Rc::default(),
+            cache: Rc::default(),
+        }
+    }
+
+    fn set(&self, preview: &Preview) {
+        match preview {
+            Preview::Image(texture) => {
+                self.picture.set_paintable(Some(texture));
+                self.stack.set_visible_child_name("image");
+            }
+            Preview::Text(text) => {
+                self.text.set_text(text);
+                self.stack.set_visible_child_name("text");
+            }
+            Preview::Message(message) => {
+                self.message.set_text(message);
+                self.stack.set_visible_child_name("message");
+            }
+        }
+    }
+
+    fn clear(&self) {
+        self.generation.set(self.generation.get() + 1);
+        self.picture.set_paintable(None::<&gdk::Paintable>);
+        self.text.set_text("");
+        self.message.set_text("");
+        self.stack.set_visible_child_name("message");
+    }
+
+    /// Shows the cliphist entry `line`, decoding it in the background if needed.
+    fn show_clip(&self, line: &str, binary: bool) {
+        let generation = self.generation.get() + 1;
+        self.generation.set(generation);
+        if let Some(preview) = self.cache.borrow().get(line) {
+            self.set(preview);
+            return;
+        }
+        // Blank rather than leaving the previous entry up while this one loads.
+        self.set(&Preview::Message(String::new()));
+
+        let pane = self.clone();
+        let line = line.to_owned();
+        glib::spawn_future_local(async move {
+            let decode_line = line.clone();
+            let preview = gio::spawn_blocking(move || load_preview(&decode_line, binary))
+                .await
+                .unwrap_or_else(|_| Preview::Message("Couldn't load this entry".into()));
+            pane.cache.borrow_mut().insert(line, preview.clone());
+            if pane.generation.get() == generation {
+                pane.set(&preview);
+            }
+        });
+    }
+}
+
+/// Decodes a clipboard entry for the preview pane. Runs on a worker thread.
+fn load_preview(line: &str, binary: bool) -> Preview {
+    let bytes = match decode_clip(line) {
+        Ok(bytes) => bytes,
+        Err(_) => return Preview::Message("Couldn't load this entry".into()),
+    };
+    if binary {
+        return match gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
+            Ok(texture) => Preview::Image(texture),
+            Err(_) => Preview::Message("No preview for this kind of data".into()),
+        };
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    match text.char_indices().nth(PREVIEW_TEXT_LIMIT) {
+        Some((cut, _)) => Preview::Text(format!("{}…", &text[..cut])),
+        None => Preview::Text(text.into_owned()),
+    }
+}
+
 struct Launcher {
     window: gtk::ApplicationWindow,
     entry: gtk::Entry,
@@ -435,6 +591,7 @@ struct Launcher {
     config: RefCell<Config>,
     /// Holds the CSS from `font_css`, reloaded whenever the font changes.
     font_provider: gtk::CssProvider,
+    preview: PreviewPane,
 }
 
 impl Launcher {
@@ -459,6 +616,7 @@ impl Launcher {
                 self.list.unselect_all();
                 self.cursor.replace(None);
                 self.anchor.replace(None);
+                self.preview.clear();
             }
         }
     }
@@ -490,6 +648,9 @@ impl Launcher {
             _ => gtk::SelectionMode::Single,
         });
         self.list.set_placeholder(None::<&gtk::Widget>);
+        // The clipboard view is twice as wide, with the preview on the right.
+        self.preview.clear();
+        self.preview.root.set_visible(view == View::Clipboard);
         let (search_hint, items) = match view {
             View::Apps => ("Search apps…", self.apps.borrow().clone()),
             View::Clipboard => {
@@ -598,12 +759,16 @@ impl Launcher {
         self.cursor.replace(Some(row.clone()));
         self.anchor.replace(None);
         self.scroll_to(row);
-        // Preview the font under the cursor on the whole launcher.
-        if self.view.get() == View::Fonts {
-            if let Some(Item::Font(font)) = self.item_at(row) {
+        match (self.view.get(), self.item_at(row)) {
+            // Preview the font under the cursor on the whole launcher.
+            (View::Fonts, Some(Item::Font(font))) => {
                 let size = self.config.borrow().font_size;
                 self.font_provider.load_from_string(&font_css(font.as_deref(), size));
             }
+            (View::Clipboard, Some(Item::Clip { line, binary, .. })) => {
+                self.preview.show_clip(&line, binary);
+            }
+            _ => {}
         }
     }
 
@@ -666,6 +831,9 @@ impl Launcher {
         self.scroll_to(&rows[next]);
         self.cursor.replace(Some(rows[next].clone()));
         self.anchor.replace(Some(anchor));
+        if let Some(Item::Clip { line, binary, .. }) = self.item_at(&rows[next]) {
+            self.preview.show_clip(&line, binary);
+        }
     }
 
     fn search_focused(&self) -> bool {
@@ -765,6 +933,7 @@ impl Launcher {
         // Undo any font preview left over from the font list.
         self.apply_font();
         *self.apps.borrow_mut() = load_apps(&self.history.borrow());
+        self.preview.cache.borrow_mut().clear();
         self.show(View::Apps);
         // Collapse the search bar now rather than animating it on the next open.
         let transition = self.search_bar.transition_type();
@@ -1004,8 +1173,6 @@ fn build_launcher(app: &gtk::Application) -> Rc<Launcher> {
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("anaslauncher")
-        .default_width(700)
-        .default_height(420)
         .resizable(false)
         .build();
 
@@ -1047,10 +1214,17 @@ fn build_launcher(app: &gtk::Application) -> Rc<Launcher> {
         .child(&search_box)
         .build();
 
-    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    vbox.append(&search_bar);
-    vbox.append(&scroller);
-    window.set_child(Some(&vbox));
+    // The window isn't resizable, so it sizes itself to this: the launcher
+    // box, plus the preview pane when that's showing.
+    let launcher_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    launcher_box.set_size_request(WIDTH, HEIGHT);
+    launcher_box.append(&search_bar);
+    launcher_box.append(&scroller);
+    let preview = PreviewPane::new();
+    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    hbox.append(&launcher_box);
+    hbox.append(&preview.root);
+    window.set_child(Some(&hbox));
 
     let launcher = Rc::new(Launcher {
         window: window.clone(),
@@ -1068,6 +1242,7 @@ fn build_launcher(app: &gtk::Application) -> Rc<Launcher> {
         history: RefCell::new(history),
         config: RefCell::new(Config::load()),
         font_provider,
+        preview,
     });
     launcher.apply_font();
     launcher.set_items(apps);
