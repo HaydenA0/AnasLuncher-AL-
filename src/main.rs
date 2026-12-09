@@ -1292,12 +1292,13 @@ fn build_launcher(app: &gtk::Application) -> Rc<Launcher> {
                 | gdk::ModifierType::SUPER_MASK,
         );
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-        // Ctrl+J/K are aliases for Down/Up (Shift arrives as uppercase J/K).
-        let key = match key {
-            gdk::Key::j | gdk::Key::J if ctrl => gdk::Key::Down,
-            gdk::Key::k | gdk::Key::K if ctrl => gdk::Key::Up,
-            key => key,
+        // Shift+J/K are aliases for Down/Up; search ignores case, so capitals
+        // aren't needed for typing. Checking Shift (not just the uppercase key)
+        // keeps j/k typing normally with Caps Lock on.
+        let (key, shift) = match key {
+            gdk::Key::J if shift && !modified => (gdk::Key::Down, false),
+            gdk::Key::K if shift && !modified => (gdk::Key::Up, false),
+            key => (key, shift),
         };
         let view = l.view.get();
         let on_size_row = || matches!(l.cursor_item(), Some(Item::FontSizeSetting));
