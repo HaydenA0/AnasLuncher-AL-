@@ -1,9 +1,10 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -13,6 +14,8 @@ use gtk::{gdk, gio, glib};
 use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 
 const APP_ID: &str = "dev.anas.anaslauncher";
+/// D-Bus object path GApplication exports for `APP_ID`.
+const APP_PATH: &str = "/dev/anas/anaslauncher";
 
 /// Two presses of `v` closer together than this open the clipboard instead of typing.
 const DOUBLE_TAP_US: i64 = 250_000;
@@ -65,11 +68,150 @@ list row:selected {
 }
 ";
 
+/// `al` toggles the launcher, `al --daemon` runs the background instance that
+/// owns the window, and `al --quit` stops it.
+///
+/// The daemon keeps GTK and the window alive between uses, so opening only
+/// has to show an already-built window instead of starting GTK from scratch.
 fn main() -> glib::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--daemon") => run_daemon(args.iter().any(|arg| arg == "--open")),
+        Some("--quit") => {
+            quit_daemon();
+            glib::ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("al: unknown option {other} (expected --daemon or --quit)");
+            glib::ExitCode::FAILURE
+        }
+        None => toggle(),
+    }
+}
+
+/// Asks the daemon to show or hide the launcher, starting it if it isn't running.
+fn toggle() -> glib::ExitCode {
+    if call_daemon("Activate", &(platform_data(),).to_variant()).is_ok() {
+        return glib::ExitCode::SUCCESS;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        eprintln!("al: can't find my own executable to start the daemon");
+        return glib::ExitCode::FAILURE;
+    };
+    let mut daemon = Command::new(exe);
+    daemon
+        .args(["--daemon", "--open"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe; it detaches the daemon from this
+    // terminal so closing the terminal doesn't take the launcher with it.
+    unsafe {
+        daemon.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    match daemon.spawn() {
+        Ok(_) => glib::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("al: failed to start the daemon: {err}");
+            glib::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Calls a method of the daemon's `org.freedesktop.Application` interface
+/// directly over D-Bus, which is much faster than starting GTK to do it.
+fn call_daemon(method: &str, args: &glib::Variant) -> Result<glib::Variant, glib::Error> {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+    bus.call_sync(
+        Some(APP_ID),
+        APP_PATH,
+        "org.freedesktop.Application",
+        method,
+        Some(args),
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        -1,
+        gio::Cancellable::NONE,
+    )
+}
+
+/// Stops the daemon and waits (up to 2s) for it to exit, so a new one can
+/// start right after without finding the old one still there.
+fn quit_daemon() {
+    let args = ("quit", Vec::<glib::Variant>::new(), platform_data()).to_variant();
+    if call_daemon("ActivateAction", &args).is_err() {
+        return; // Not running.
+    }
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return;
+    };
+    for _ in 0..200 {
+        let running = bus
+            .call_sync(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                Some(&(APP_ID,).to_variant()),
+                Some(glib::VariantTy::new("(b)").expect("valid type")),
+                gio::DBusCallFlags::NONE,
+                -1,
+                gio::Cancellable::NONE,
+            )
+            .is_ok_and(|reply| reply.get::<(bool,)>() == Some((true,)));
+        if !running {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn platform_data() -> HashMap<String, glib::Variant> {
+    HashMap::new()
+}
+
+/// Runs the instance that owns the window. With `open`, shows it right away.
+fn run_daemon(open: bool) -> glib::ExitCode {
     let app = gtk::Application::builder().application_id(APP_ID).build();
-    app.connect_startup(|_| load_css());
-    app.connect_activate(build_window);
-    app.run()
+    let launcher: Rc<OnceCell<Rc<Launcher>>> = Rc::default();
+
+    let quit = gio::SimpleAction::new("quit", None);
+    quit.connect_activate(glib::clone!(
+        #[weak]
+        app,
+        move |_, _| app.quit()
+    ));
+    app.add_action(&quit);
+
+    let l = launcher.clone();
+    app.connect_startup(move |app| {
+        load_css();
+        // Stay alive with no window showing; that's the point of the daemon.
+        std::mem::forget(app.hold());
+        let launcher = build_launcher(app);
+        // Set up the renderer now so the first open is as fast as the rest.
+        WidgetExt::realize(&launcher.window);
+        let _ = l.set(launcher);
+    });
+
+    // GApplication activates the first instance once on startup; only open
+    // then if asked to. Every later activation is a toggle from `al`.
+    let first = Cell::new(true);
+    app.connect_activate(move |_| {
+        let Some(launcher) = launcher.get() else {
+            return;
+        };
+        if first.replace(false) && !open {
+            return;
+        }
+        launcher.toggle();
+    });
+
+    // A second daemon just activates the first one, so drop our own flags.
+    app.run_with_args(&["al"])
 }
 
 fn load_css() {
@@ -276,7 +418,8 @@ struct Launcher {
     list: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
     /// All apps, kept so Escape can return to them from the other views.
-    apps: Vec<Item>,
+    /// Reloaded each time the launcher is hidden, to pick up new installs.
+    apps: RefCell<Vec<Item>>,
     entries: RefCell<Vec<(Item, gtk::ListBoxRow)>>,
     view: Cell<View>,
     /// The row the arrow keys move from. Tracked separately from the selection, which
@@ -348,7 +491,7 @@ impl Launcher {
         });
         self.list.set_placeholder(None::<&gtk::Widget>);
         let (search_hint, items) = match view {
-            View::Apps => ("Search apps…", self.apps.clone()),
+            View::Apps => ("Search apps…", self.apps.borrow().clone()),
             View::Clipboard => {
                 let (items, empty_text) = match load_clips() {
                     Ok(items) => (items, "Clipboard history is empty"),
@@ -576,7 +719,7 @@ impl Launcher {
             [] | [Item::FontSizeSetting] => {}
             [Item::App(app)] => {
                 self.launch(app);
-                self.window.close();
+                self.hide();
             }
             [Item::OpenSettings] => self.show(View::Settings),
             [Item::FontSetting] => self.show_fonts(),
@@ -585,7 +728,7 @@ impl Launcher {
                 if let Err(err) = copy_clips(clips) {
                     eprintln!("al: failed to copy clipboard entries: {err}");
                 }
-                self.window.close();
+                self.hide();
             }
         }
     }
@@ -593,7 +736,7 @@ impl Launcher {
     /// Escape steps back one view, and closes the launcher from the app list.
     fn back(&self) {
         match self.view.get() {
-            View::Apps => self.window.close(),
+            View::Apps => self.hide(),
             View::Clipboard | View::Settings => self.show(View::Apps),
             View::Fonts => {
                 // Drop the preview and go back to the saved font.
@@ -601,6 +744,33 @@ impl Launcher {
                 self.show_settings(Item::FontSetting);
             }
         }
+    }
+
+    fn toggle(&self) {
+        if self.window.is_visible() {
+            self.hide();
+        } else {
+            self.window.present();
+        }
+    }
+
+    /// Hides the window and resets it to a fresh app list while it's out of sight,
+    /// so the next open shows up instantly and clean.
+    fn hide(&self) {
+        self.window.set_visible(false);
+        // Drop the surface too. Re-showing a merely hidden layer-shell window
+        // leaves GDK's frame clock stuck, and then key presses never arrive.
+        // Recreating it is cheap since the renderer stays alive.
+        WidgetExt::unrealize(&self.window);
+        // Undo any font preview left over from the font list.
+        self.apply_font();
+        *self.apps.borrow_mut() = load_apps(&self.history.borrow());
+        self.show(View::Apps);
+        // Collapse the search bar now rather than animating it on the next open.
+        let transition = self.search_bar.transition_type();
+        self.search_bar.set_transition_type(gtk::RevealerTransitionType::None);
+        self.search_bar.set_reveal_child(false);
+        self.search_bar.set_transition_type(transition);
     }
 
     fn cursor_item(&self) -> Option<Item> {
@@ -829,13 +999,8 @@ fn icon_row(icon: gtk::Image, label: &str) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&hbox).build()
 }
 
-fn build_window(app: &gtk::Application) {
-    // Running `al` while it's already open closes it, so one keybinding toggles it.
-    if let Some(window) = app.active_window() {
-        window.close();
-        return;
-    }
-
+/// Builds the (hidden) launcher window and wires up its keys.
+fn build_launcher(app: &gtk::Application) -> Rc<Launcher> {
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("anaslauncher")
@@ -893,7 +1058,7 @@ fn build_window(app: &gtk::Application) {
         search_bar,
         list: list.clone(),
         scroller,
-        apps: apps.clone(),
+        apps: RefCell::new(apps.clone()),
         entries: RefCell::new(Vec::new()),
         view: Cell::new(View::Apps),
         cursor: RefCell::new(None),
@@ -971,5 +1136,12 @@ fn build_window(app: &gtk::Application) {
     });
     window.add_controller(keys);
 
-    window.present();
+    // The window is only ever hidden, never closed, while the daemon runs.
+    let l = launcher.clone();
+    window.connect_close_request(move |_| {
+        l.hide();
+        glib::Propagation::Stop
+    });
+
+    launcher
 }
