@@ -35,7 +35,7 @@ entry {
     border: none;
     box-shadow: none;
     outline: none;
-    font-size: 18px;
+    font-size: 1.3em;
     padding: 12px 16px;
 }
 separator {
@@ -48,6 +48,9 @@ list row {
     padding: 6px 10px;
     margin: 0 6px;
     border-radius: 8px;
+}
+label.setting-value {
+    color: #888888;
 }
 label.placeholder {
     color: #888888;
@@ -103,17 +106,12 @@ impl History {
     }
 
     fn save(&self) -> io::Result<()> {
-        let path = Self::path();
-        fs::create_dir_all(path.parent().expect("history path has a parent"))?;
         let text: String = self
             .0
             .iter()
             .map(|(id, (count, last))| format!("{id}\t{count}\t{last}\n"))
             .collect();
-        // Write then rename so a crash mid-write can't leave a truncated file.
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(tmp, path)
+        write_atomic(&Self::path(), &text)
     }
 
     fn record(&mut self, id: &str) {
@@ -124,16 +122,108 @@ impl History {
     }
 
     /// Sort key: most launched first, then most recently launched.
-    fn rank(&self, app: &gio::AppInfo) -> Reverse<(u32, i64)> {
-        let used = app.id().and_then(|id| self.0.get(id.as_str()).copied());
+    fn rank(&self, id: Option<&str>) -> Reverse<(u32, i64)> {
+        let used = id.and_then(|id| self.0.get(id).copied());
         Reverse(used.unwrap_or_default())
     }
 }
 
-/// One row in the list: an app in the default view, or a clipboard entry.
+/// Writes via a temp file and rename so a crash mid-write can't leave a truncated file.
+fn write_atomic(path: &std::path::Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(tmp, path)
+}
+
+/// User settings, stored as `key = value` lines. `None` means use the system default.
+#[derive(Default)]
+struct Config {
+    font: Option<String>,
+    font_size: Option<u32>,
+}
+
+impl Config {
+    fn path() -> PathBuf {
+        glib::user_config_dir().join("anaslauncher").join("config")
+    }
+
+    fn load() -> Self {
+        let mut config = Self::default();
+        let Ok(text) = fs::read_to_string(Self::path()) else {
+            return config;
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "font" if !value.is_empty() => config.font = Some(value.to_owned()),
+                "font_size" => config.font_size = value.parse().ok(),
+                _ => {}
+            }
+        }
+        config
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let mut text = String::new();
+        if let Some(font) = &self.font {
+            text += &format!("font = {font}\n");
+        }
+        if let Some(size) = self.font_size {
+            text += &format!("font_size = {size}\n");
+        }
+        write_atomic(&Self::path(), &text)
+    }
+}
+
+/// CSS that sets the launcher's font; empty when both are left at the default.
+fn font_css(font: Option<&str>, size: Option<u32>) -> String {
+    let mut rules = String::new();
+    if let Some(font) = font {
+        let font = font.replace(['"', '\\'], "");
+        rules += &format!("font-family: \"{font}\";");
+    }
+    if let Some(size) = size {
+        rules += &format!("font-size: {size}pt;");
+    }
+    if rules.is_empty() {
+        rules
+    } else {
+        format!("window {{ {rules} }}")
+    }
+}
+
+/// The desktop's font size in points, used until a size is chosen.
+fn system_font_size() -> u32 {
+    gtk::Settings::default()
+        .and_then(|settings| settings.gtk_font_name())
+        .map(|name| gtk::pango::FontDescription::from_string(&name).size() / gtk::pango::SCALE)
+        .filter(|size| *size > 0)
+        .map_or(11, |size| size as u32)
+}
+
+/// Smallest and largest font size the arrow keys go to.
+const FONT_SIZES: (u32, u32) = (6, 40);
+
+/// Id used to rank the Settings entry by launch history like a real app.
+const SETTINGS_ID: &str = "anaslauncher:settings";
+
+/// One row in the list.
 #[derive(Clone)]
 enum Item {
     App(gio::AppInfo),
+    /// The launcher's own Settings entry in the app list.
+    OpenSettings,
+    /// Rows of the settings view.
+    FontSetting,
+    FontSizeSetting,
+    /// A choice in the font list; `None` is the system default.
+    Font(Option<String>),
     /// `line` is the raw `cliphist list` line, which `cliphist decode` takes back.
     /// `binary` marks images and other non-text data.
     Clip {
@@ -147,9 +237,31 @@ impl Item {
     fn label(&self) -> String {
         match self {
             Item::App(app) => app.display_name().into(),
+            Item::OpenSettings => "Settings".into(),
+            Item::FontSetting => "Font".into(),
+            Item::FontSizeSetting => "Font size".into(),
+            Item::Font(font) => font.clone().unwrap_or_else(|| "Default".into()),
             Item::Clip { label, .. } => label.clone(),
         }
     }
+
+    /// History id, for sorting the app list.
+    fn id(&self) -> Option<String> {
+        match self {
+            Item::App(app) => app.id().map(Into::into),
+            Item::OpenSettings => Some(SETTINGS_ID.into()),
+            _ => None,
+        }
+    }
+}
+
+/// What the list is currently showing.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Apps,
+    Clipboard,
+    Settings,
+    Fonts,
 }
 
 struct Launcher {
@@ -159,11 +271,10 @@ struct Launcher {
     search_bar: gtk::Revealer,
     list: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
-    /// All apps, kept so Escape can return from the clipboard view.
+    /// All apps, kept so Escape can return to them from the other views.
     apps: Vec<Item>,
     entries: RefCell<Vec<(Item, gtk::ListBoxRow)>>,
-    /// Whether the clipboard history is showing instead of apps.
-    clipboard: Cell<bool>,
+    view: Cell<View>,
     /// The row the arrow keys move from. Tracked separately from the selection, which
     /// can span several rows in the clipboard view.
     cursor: RefCell<Option<gtk::ListBoxRow>>,
@@ -174,6 +285,9 @@ struct Launcher {
     /// Key currently held down; further presses of it are key repeat, not taps.
     held: Cell<Option<gdk::Key>>,
     history: RefCell<History>,
+    config: RefCell<Config>,
+    /// Holds the CSS from `font_css`, reloaded whenever the font changes.
+    font_provider: gtk::CssProvider,
 }
 
 impl Launcher {
@@ -208,7 +322,7 @@ impl Launcher {
         let entries = items
             .into_iter()
             .map(|item| {
-                let row = item_row(&item);
+                let row = item_row(&item, &self.config.borrow());
                 self.list.append(&row);
                 (item, row)
             })
@@ -218,30 +332,116 @@ impl Launcher {
         self.apply_filter();
     }
 
-    fn open_clipboard(&self) {
-        self.clipboard.set(true);
+    /// Switches the list to `view`, clearing the search.
+    fn show(&self, view: View) {
+        self.view.set(view);
         self.last_tap.set(None);
         self.entry.set_text("");
-        self.entry.set_placeholder_text(Some("Search clipboard…"));
-        self.list.set_selection_mode(gtk::SelectionMode::Multiple);
-        let (items, empty_text) = match load_clips() {
-            Ok(items) => (items, "Clipboard history is empty"),
-            Err(_) => (Vec::new(), "Install cliphist to see clipboard history"),
+        // Only the clipboard lets several entries be picked at once.
+        self.list.set_selection_mode(match view {
+            View::Clipboard => gtk::SelectionMode::Multiple,
+            _ => gtk::SelectionMode::Single,
+        });
+        self.list.set_placeholder(None::<&gtk::Widget>);
+        let (search_hint, items) = match view {
+            View::Apps => ("Search apps…", self.apps.clone()),
+            View::Clipboard => {
+                let (items, empty_text) = match load_clips() {
+                    Ok(items) => (items, "Clipboard history is empty"),
+                    Err(_) => (Vec::new(), "Install cliphist to see clipboard history"),
+                };
+                let placeholder = gtk::Label::new(Some(empty_text));
+                placeholder.add_css_class("placeholder");
+                self.list.set_placeholder(Some(&placeholder));
+                ("Search clipboard…", items)
+            }
+            View::Settings => (
+                "Search settings…",
+                vec![Item::FontSetting, Item::FontSizeSetting],
+            ),
+            View::Fonts => ("Search fonts…", self.font_items()),
         };
-        let placeholder = gtk::Label::new(Some(empty_text));
-        placeholder.add_css_class("placeholder");
-        self.list.set_placeholder(Some(&placeholder));
+        self.entry.set_placeholder_text(Some(search_hint));
         self.set_items(items);
     }
 
-    fn close_clipboard(&self) {
-        self.clipboard.set(false);
-        self.last_tap.set(None);
-        self.entry.set_text("");
-        self.entry.set_placeholder_text(Some("Search apps…"));
-        self.list.set_selection_mode(gtk::SelectionMode::Single);
-        self.list.set_placeholder(None::<&gtk::Widget>);
-        self.set_items(self.apps.clone());
+    /// "Default" followed by every installed font family, A–Z.
+    fn font_items(&self) -> Vec<Item> {
+        let mut families: Vec<String> = self
+            .window
+            .pango_context()
+            .list_families()
+            .iter()
+            .map(|family| family.name().into())
+            .collect();
+        families.sort_by_cached_key(|name| name.to_lowercase());
+        families.dedup();
+        std::iter::once(Item::Font(None))
+            .chain(families.into_iter().map(|name| Item::Font(Some(name))))
+            .collect()
+    }
+
+    fn show_settings(&self, focus: Item) {
+        self.show(View::Settings);
+        self.select_item(|item| std::mem::discriminant(item) == std::mem::discriminant(&focus));
+    }
+
+    fn show_fonts(&self) {
+        self.show(View::Fonts);
+        let current = self.config.borrow().font.clone();
+        self.select_item(|item| matches!(item, Item::Font(font) if *font == current));
+    }
+
+    fn select_item(&self, matches: impl Fn(&Item) -> bool) {
+        let row = self
+            .entries
+            .borrow()
+            .iter()
+            .find(|(item, row)| row.is_visible() && matches(item))
+            .map(|(_, row)| row.clone());
+        if let Some(row) = row {
+            self.select(&row);
+        }
+    }
+
+    fn item_at(&self, row: &gtk::ListBoxRow) -> Option<Item> {
+        self.entries
+            .borrow()
+            .iter()
+            .find(|(_, r)| r == row)
+            .map(|(item, _)| item.clone())
+    }
+
+    /// Applies the saved font settings to the launcher.
+    fn apply_font(&self) {
+        let config = self.config.borrow();
+        self.font_provider
+            .load_from_string(&font_css(config.font.as_deref(), config.font_size));
+    }
+
+    fn save_config(&self) {
+        if let Err(err) = self.config.borrow().save() {
+            eprintln!("al: failed to save settings: {err}");
+        }
+        self.apply_font();
+    }
+
+    fn set_font(&self, font: Option<String>) {
+        self.config.borrow_mut().font = font;
+        self.save_config();
+        self.show_settings(Item::FontSetting);
+    }
+
+    /// Left/Right on the Font size row.
+    fn adjust_font_size(&self, delta: i32) {
+        {
+            let mut config = self.config.borrow_mut();
+            let size = config.font_size.unwrap_or_else(system_font_size) as i32;
+            let (min, max) = FONT_SIZES;
+            config.font_size = Some((size + delta).clamp(min as i32, max as i32) as u32);
+        }
+        self.save_config();
+        self.show_settings(Item::FontSizeSetting);
     }
 
     /// Selects just `row` and makes it the cursor.
@@ -251,19 +451,29 @@ impl Launcher {
         self.cursor.replace(Some(row.clone()));
         self.anchor.replace(None);
         self.scroll_to(row);
+        // Preview the font under the cursor on the whole launcher.
+        if self.view.get() == View::Fonts {
+            if let Some(Item::Font(font)) = self.item_at(row) {
+                let size = self.config.borrow().font_size;
+                self.font_provider.load_from_string(&font_css(font.as_deref(), size));
+            }
+        }
     }
 
     /// Keeps `row` in view without moving focus away from the search box.
     fn scroll_to(&self, row: &gtk::ListBoxRow) {
-        let adj = self.scroller.vadjustment();
-        if let Some(bounds) = row.compute_bounds(&self.list) {
-            let (top, bottom) = (bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
-            if top < adj.value() {
-                adj.set_value(top);
-            } else if bottom > adj.value() + adj.page_size() {
-                adj.set_value(bottom - adj.page_size());
-            }
+        if scroll_into_view(&self.scroller, &self.list, row) {
+            return;
         }
+        // Rows just added have no size until the next layout; retry each frame until then.
+        let (scroller, list) = (self.scroller.clone(), self.list.clone());
+        row.add_tick_callback(move |row, _| {
+            if scroll_into_view(&scroller, &list, row) {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
     }
 
     /// The visible rows plus the index `delta` steps from the cursor.
@@ -338,7 +548,7 @@ impl Launcher {
         match self.last_tap.get() {
             Some((prev, at)) if !repeat && prev == key && now - at < DOUBLE_TAP_US => {
                 // Opening the clipboard clears the search, so the first `v` goes too.
-                self.open_clipboard();
+                self.show(View::Clipboard);
             }
             _ => {
                 if !repeat {
@@ -349,7 +559,7 @@ impl Launcher {
         }
     }
 
-    /// Launches the selected app, or copies the selected clipboard entries.
+    /// Enter: launches an app, copies clipboard entries, or acts on a settings row.
     fn activate_selected(&self) {
         let selected: Vec<Item> = self
             .entries
@@ -359,15 +569,39 @@ impl Launcher {
             .map(|(item, _)| item.clone())
             .collect();
         match selected.as_slice() {
-            [] => return,
-            [Item::App(app)] => self.launch(app),
+            [] | [Item::FontSizeSetting] => {}
+            [Item::App(app)] => {
+                self.launch(app);
+                self.window.close();
+            }
+            [Item::OpenSettings] => self.show(View::Settings),
+            [Item::FontSetting] => self.show_fonts(),
+            [Item::Font(font)] => self.set_font(font.clone()),
             clips => {
                 if let Err(err) = copy_clips(clips) {
                     eprintln!("al: failed to copy clipboard entries: {err}");
                 }
+                self.window.close();
             }
         }
-        self.window.close();
+    }
+
+    /// Escape steps back one view, and closes the launcher from the app list.
+    fn back(&self) {
+        match self.view.get() {
+            View::Apps => self.window.close(),
+            View::Clipboard | View::Settings => self.show(View::Apps),
+            View::Fonts => {
+                // Drop the preview and go back to the saved font.
+                self.apply_font();
+                self.show_settings(Item::FontSetting);
+            }
+        }
+    }
+
+    fn cursor_item(&self) -> Option<Item> {
+        let cursor = self.cursor.borrow().clone()?;
+        self.item_at(&cursor)
     }
 
     fn launch(&self, app: &gio::AppInfo) {
@@ -385,6 +619,24 @@ impl Launcher {
             Err(err) => eprintln!("al: failed to launch {}: {err}", app.display_name()),
         }
     }
+}
+
+/// Scrolls so `row` is visible; false if it hasn't been laid out yet.
+fn scroll_into_view(scroller: &gtk::ScrolledWindow, list: &gtk::ListBox, row: &gtk::ListBoxRow) -> bool {
+    if row.height() == 0 {
+        return false;
+    }
+    let Some(bounds) = row.compute_bounds(list) else {
+        return false;
+    };
+    let adj = scroller.vadjustment();
+    let (top, bottom) = (bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
+    if top < adj.value() {
+        adj.set_value(top);
+    } else if bottom > adj.value() + adj.page_size() {
+        adj.set_value(bottom - adj.page_size());
+    }
+    true
 }
 
 /// How cliphist previews non-text entries, e.g. `[[ binary data 40 KiB png 800x600 ]]`.
@@ -433,7 +685,7 @@ fn copy_clips(clips: &[Item]) -> io::Result<()> {
         .iter()
         .filter_map(|item| match item {
             Item::Clip { line, binary, .. } => Some((line.as_str(), *binary)),
-            Item::App(_) => None,
+            _ => None,
         })
         .collect();
     let data = match lines.as_slice() {
@@ -507,23 +759,55 @@ fn with_silenced_stdio<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-fn load_apps(history: &History) -> Vec<gio::AppInfo> {
+/// Installed apps plus the Settings entry, most used first, then A–Z.
+fn load_apps(history: &History) -> Vec<Item> {
     let mut apps: Vec<_> = gio::AppInfo::all()
         .into_iter()
         .filter(|app| app.should_show())
+        .map(Item::App)
+        .chain([Item::OpenSettings])
         .collect();
-    apps.sort_by_cached_key(|app| (history.rank(app), app.display_name().to_lowercase()));
+    apps.sort_by_cached_key(|item| (history.rank(item.id().as_deref()), item.label().to_lowercase()));
     apps
 }
 
-fn item_row(item: &Item) -> gtk::ListBoxRow {
+fn item_row(item: &Item, config: &Config) -> gtk::ListBoxRow {
     match item {
-        Item::App(app) => app_row(app),
-        Item::Clip { label, .. } => clip_row(label),
+        Item::App(app) => {
+            let icon = match app.icon() {
+                Some(icon) => gtk::Image::from_gicon(&icon),
+                None => gtk::Image::from_icon_name("application-x-executable"),
+            };
+            icon_row(icon, &app.display_name())
+        }
+        Item::OpenSettings => icon_row(gtk::Image::from_icon_name("preferences-system"), "Settings"),
+        Item::FontSetting => {
+            let font = config.font.as_deref().unwrap_or("Default");
+            setting_row("Font", &format!("{font}  ›"))
+        }
+        Item::FontSizeSetting => {
+            let size = match config.font_size {
+                Some(size) => size.to_string(),
+                None => format!("Default ({})", system_font_size()),
+            };
+            setting_row("Font size", &format!("‹  {size}  ›"))
+        }
+        Item::Font(_) | Item::Clip { .. } => text_row(&item.label()),
     }
 }
 
-fn clip_row(label: &str) -> gtk::ListBoxRow {
+/// A settings row: name on the left, current value dimmed on the right.
+fn setting_row(name: &str, value: &str) -> gtk::ListBoxRow {
+    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let name = gtk::Label::builder().label(name).xalign(0.0).hexpand(true).build();
+    let value = gtk::Label::new(Some(value));
+    value.add_css_class("setting-value");
+    hbox.append(&name);
+    hbox.append(&value);
+    gtk::ListBoxRow::builder().child(&hbox).build()
+}
+
+fn text_row(label: &str) -> gtk::ListBoxRow {
     let label = gtk::Label::builder()
         .label(label)
         .xalign(0.0)
@@ -533,15 +817,11 @@ fn clip_row(label: &str) -> gtk::ListBoxRow {
     gtk::ListBoxRow::builder().child(&label).build()
 }
 
-fn app_row(app: &gio::AppInfo) -> gtk::ListBoxRow {
+fn icon_row(icon: gtk::Image, label: &str) -> gtk::ListBoxRow {
     let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let icon = match app.icon() {
-        Some(icon) => gtk::Image::from_gicon(&icon),
-        None => gtk::Image::from_icon_name("application-x-executable"),
-    };
     icon.set_pixel_size(32);
     hbox.append(&icon);
-    hbox.append(&gtk::Label::new(Some(&app.display_name())));
+    hbox.append(&gtk::Label::new(Some(label)));
     gtk::ListBoxRow::builder().child(&hbox).build()
 }
 
@@ -580,7 +860,14 @@ fn build_window(app: &gtk::Application) {
         .build();
 
     let history = History::load();
-    let apps: Vec<_> = load_apps(&history).into_iter().map(Item::App).collect();
+    let apps = load_apps(&history);
+    let font_provider = gtk::CssProvider::new();
+    // Above the base CSS so the chosen font wins.
+    gtk::style_context_add_provider_for_display(
+        &WidgetExt::display(&window),
+        &font_provider,
+        gtk::STYLE_PROVIDER_PRIORITY_USER,
+    );
 
     let search_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     search_box.append(&entry);
@@ -604,13 +891,16 @@ fn build_window(app: &gtk::Application) {
         scroller,
         apps: apps.clone(),
         entries: RefCell::new(Vec::new()),
-        clipboard: Cell::new(false),
+        view: Cell::new(View::Apps),
         cursor: RefCell::new(None),
         anchor: RefCell::new(None),
         last_tap: Cell::new(None),
         held: Cell::new(None),
         history: RefCell::new(history),
+        config: RefCell::new(Config::load()),
+        font_provider,
     });
+    launcher.apply_font();
     launcher.set_items(apps);
 
     let l = launcher.clone();
@@ -640,15 +930,25 @@ fn build_window(app: &gtk::Application) {
                 | gdk::ModifierType::SUPER_MASK,
         );
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        // Ctrl+J/K are aliases for Down/Up (Shift arrives as uppercase J/K).
+        let key = match key {
+            gdk::Key::j | gdk::Key::J if ctrl => gdk::Key::Down,
+            gdk::Key::k | gdk::Key::K if ctrl => gdk::Key::Up,
+            key => key,
+        };
+        let view = l.view.get();
+        let on_size_row = || matches!(l.cursor_item(), Some(Item::FontSizeSetting));
         match key {
-            gdk::Key::Escape if l.clipboard.get() => l.close_clipboard(),
-            gdk::Key::Escape => l.window.close(),
+            gdk::Key::Escape => l.back(),
             gdk::Key::Return | gdk::Key::KP_Enter => l.activate_selected(),
-            gdk::Key::Down if shift && l.clipboard.get() => l.extend_selection(1),
-            gdk::Key::Up if shift && l.clipboard.get() => l.extend_selection(-1),
+            gdk::Key::Down if shift && view == View::Clipboard => l.extend_selection(1),
+            gdk::Key::Up if shift && view == View::Clipboard => l.extend_selection(-1),
             gdk::Key::Down => l.move_selection(1),
             gdk::Key::Up => l.move_selection(-1),
-            gdk::Key::v if !modified && !l.clipboard.get() => l.clipboard_key(),
+            gdk::Key::Right if view == View::Settings && on_size_row() => l.adjust_font_size(1),
+            gdk::Key::Left if view == View::Settings && on_size_row() => l.adjust_font_size(-1),
+            gdk::Key::v if !modified && view == View::Apps => l.clipboard_key(),
             // The hidden search box can't take focus, so the first character
             // is typed by hand; after that the focused entry handles typing.
             _ if !modified && !l.search_focused() => match key.to_unicode() {
