@@ -1,4 +1,9 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -30,9 +35,6 @@ entry {
     outline: none;
     font-size: 18px;
     padding: 12px 16px;
-}
-entry image {
-    color: #888888;
 }
 separator {
     background-color: #2a2a2a;
@@ -67,9 +69,64 @@ fn load_css() {
     );
 }
 
+/// Launch count and last launch time (unix seconds) per desktop file id,
+/// stored as `id\tcount\tlast` lines so most-used apps can sort first.
+#[derive(Default)]
+struct History(HashMap<String, (u32, i64)>);
+
+impl History {
+    fn path() -> PathBuf {
+        glib::user_data_dir().join("anaslauncher").join("history")
+    }
+
+    fn load() -> Self {
+        let Ok(text) = fs::read_to_string(Self::path()) else {
+            return Self::default();
+        };
+        let entries = text
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split('\t');
+                let id = fields.next()?;
+                let count = fields.next()?.parse().ok()?;
+                let last = fields.next()?.parse().ok()?;
+                Some((id.to_owned(), (count, last)))
+            })
+            .collect();
+        Self(entries)
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let path = Self::path();
+        fs::create_dir_all(path.parent().expect("history path has a parent"))?;
+        let text: String = self
+            .0
+            .iter()
+            .map(|(id, (count, last))| format!("{id}\t{count}\t{last}\n"))
+            .collect();
+        // Write then rename so a crash mid-write can't leave a truncated file.
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(tmp, path)
+    }
+
+    fn record(&mut self, id: &str) {
+        let now = glib::real_time() / 1_000_000;
+        let entry = self.0.entry(id.to_owned()).or_default();
+        entry.0 += 1;
+        entry.1 = now;
+    }
+
+    /// Sort key: most launched first, then most recently launched.
+    fn rank(&self, app: &gio::AppInfo) -> Reverse<(u32, i64)> {
+        let used = app.id().and_then(|id| self.0.get(id.as_str()).copied());
+        Reverse(used.unwrap_or_default())
+    }
+}
+
 struct Launcher {
     window: gtk::ApplicationWindow,
-    entry: gtk::SearchEntry,
+    entry: gtk::Entry,
     /// Holds the search box; hidden until something is typed.
     search_bar: gtk::Revealer,
     list: gtk::ListBox,
@@ -79,6 +136,7 @@ struct Launcher {
     last_tap: Cell<Option<(gdk::Key, i64)>>,
     /// Key currently held down; further presses of it are key repeat, not taps.
     held: Cell<Option<gdk::Key>>,
+    history: RefCell<History>,
 }
 
 impl Launcher {
@@ -177,19 +235,28 @@ impl Launcher {
             return;
         };
         let ctx = WidgetExt::display(&self.window).app_launch_context();
-        if let Err(err) = app.launch(&[], Some(&ctx)) {
-            eprintln!("al: failed to launch {}: {err}", app.display_name());
+        match app.launch(&[], Some(&ctx)) {
+            Ok(()) => {
+                if let Some(id) = app.id() {
+                    let mut history = self.history.borrow_mut();
+                    history.record(&id);
+                    if let Err(err) = history.save() {
+                        eprintln!("al: failed to save launch history: {err}");
+                    }
+                }
+            }
+            Err(err) => eprintln!("al: failed to launch {}: {err}", app.display_name()),
         }
         self.window.close();
     }
 }
 
-fn load_apps() -> Vec<gio::AppInfo> {
+fn load_apps(history: &History) -> Vec<gio::AppInfo> {
     let mut apps: Vec<_> = gio::AppInfo::all()
         .into_iter()
         .filter(|app| app.should_show())
         .collect();
-    apps.sort_by_cached_key(|app| app.display_name().to_lowercase());
+    apps.sort_by_cached_key(|app| (history.rank(app), app.display_name().to_lowercase()));
     apps
 }
 
@@ -226,18 +293,21 @@ fn build_window(app: &gtk::Application) {
     window.set_keyboard_mode(KeyboardMode::Exclusive);
     window.set_namespace(Some("anaslauncher"));
 
-    let entry = gtk::SearchEntry::builder()
+    let entry = gtk::Entry::builder()
         .placeholder_text("Search apps…")
         .build();
     let list = gtk::ListBox::new();
     list.set_selection_mode(gtk::SelectionMode::Single);
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
+        // Still scrolls, just without drawing a scrollbar.
+        .vscrollbar_policy(gtk::PolicyType::External)
         .vexpand(true)
         .child(&list)
         .build();
 
-    let entries: Vec<_> = load_apps()
+    let history = History::load();
+    let entries: Vec<_> = load_apps(&history)
         .into_iter()
         .map(|app| {
             let row = app_row(&app);
@@ -269,6 +339,7 @@ fn build_window(app: &gtk::Application) {
         entries,
         last_tap: Cell::new(None),
         held: Cell::new(None),
+        history: RefCell::new(history),
     });
     launcher.apply_filter();
 
