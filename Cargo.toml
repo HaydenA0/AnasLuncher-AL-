@@ -4,3 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+gtk = { version = "0.11.5", package = "gtk4", features = ["v4_12"] }
+gtk4-layer-shell = "0.9.0"
+
+[[bin]]
+name = "al"
+path = "src/main.rs"
