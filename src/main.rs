@@ -437,7 +437,8 @@ enum Preview {
 /// until the launcher hides, so moving through the list stays smooth.
 #[derive(Clone)]
 struct PreviewPane {
-    root: gtk::Box,
+    /// Slides the pane in from the left, widening the launcher as it goes.
+    root: gtk::Revealer,
     stack: gtk::Stack,
     picture: gtk::Picture,
     text: gtk::Label,
@@ -478,12 +479,16 @@ impl PreviewPane {
         stack.add_named(&bounded(text.upcast_ref()), Some("text"));
         stack.add_named(&message, Some("message"));
 
-        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        root.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        let pane = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        pane.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         stack.add_css_class("preview");
         stack.set_size_request(WIDTH, -1);
-        root.append(&stack);
-        root.set_visible(false);
+        pane.append(&stack);
+        let root = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideRight)
+            .transition_duration(180)
+            .child(&pane)
+            .build();
 
         Self {
             root,
@@ -650,7 +655,7 @@ impl Launcher {
         self.list.set_placeholder(None::<&gtk::Widget>);
         // The clipboard view is twice as wide, with the preview on the right.
         self.preview.clear();
-        self.preview.root.set_visible(view == View::Clipboard);
+        self.preview.root.set_reveal_child(view == View::Clipboard);
         let (search_hint, items) = match view {
             View::Apps => ("Search apps…", self.apps.borrow().clone()),
             View::Clipboard => {
@@ -905,6 +910,14 @@ impl Launcher {
     fn back(&self) {
         match self.view.get() {
             View::Apps => self.hide(),
+            // With several clipboard entries picked, Escape just drops back to one.
+            View::Clipboard if self.list.selected_rows().len() > 1 => {
+                // Clone first: `select` updates the cursor, so the borrow must end here.
+                let cursor = self.cursor.borrow().clone();
+                if let Some(cursor) = cursor {
+                    self.select(&cursor);
+                }
+            }
             View::Clipboard | View::Settings => self.show(View::Apps),
             View::Fonts => {
                 // Drop the preview and go back to the saved font.
@@ -935,11 +948,9 @@ impl Launcher {
         *self.apps.borrow_mut() = load_apps(&self.history.borrow());
         self.preview.cache.borrow_mut().clear();
         self.show(View::Apps);
-        // Collapse the search bar now rather than animating it on the next open.
-        let transition = self.search_bar.transition_type();
-        self.search_bar.set_transition_type(gtk::RevealerTransitionType::None);
-        self.search_bar.set_reveal_child(false);
-        self.search_bar.set_transition_type(transition);
+        // Collapse these now rather than animating them on the next open.
+        collapse_now(&self.search_bar);
+        collapse_now(&self.preview.root);
     }
 
     fn cursor_item(&self) -> Option<Item> {
@@ -962,6 +973,13 @@ impl Launcher {
             Err(err) => eprintln!("al: failed to launch {}: {err}", app.display_name()),
         }
     }
+}
+
+fn collapse_now(revealer: &gtk::Revealer) {
+    let transition = revealer.transition_type();
+    revealer.set_transition_type(gtk::RevealerTransitionType::None);
+    revealer.set_reveal_child(false);
+    revealer.set_transition_type(transition);
 }
 
 /// Scrolls so `row` is visible; false if it hasn't been laid out yet.
