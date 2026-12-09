@@ -14,7 +14,7 @@ use gtk4_layer_shell::{KeyboardMode, Layer, LayerShell};
 
 const APP_ID: &str = "dev.anas.anaslauncher";
 
-/// Two presses of `j`/`k` closer together than this type the letter instead of navigating.
+/// Two presses of `v` closer together than this open the clipboard instead of typing.
 const DOUBLE_TAP_US: i64 = 250_000;
 
 const CSS: &str = "
@@ -164,12 +164,12 @@ struct Launcher {
     entries: RefCell<Vec<(Item, gtk::ListBoxRow)>>,
     /// Whether the clipboard history is showing instead of apps.
     clipboard: Cell<bool>,
-    /// The row j/k move from. Tracked separately from the selection, which
+    /// The row the arrow keys move from. Tracked separately from the selection, which
     /// can span several rows in the clipboard view.
     cursor: RefCell<Option<gtk::ListBoxRow>>,
-    /// Where a Shift+J/K range selection started.
+    /// Where a Shift+Up/Down range selection started.
     anchor: RefCell<Option<gtk::ListBoxRow>>,
-    /// Last `j`/`k`/`v` press and when it happened, for double-tap detection.
+    /// Last `v` press and when it happened, for double-tap detection.
     last_tap: Cell<Option<(gdk::Key, i64)>>,
     /// Key currently held down; further presses of it are key repeat, not taps.
     held: Cell<Option<gdk::Key>>,
@@ -290,7 +290,7 @@ impl Launcher {
         }
     }
 
-    /// Shift+J/K: moves the cursor and selects everything back to the anchor.
+    /// Shift+Up/Down: moves the cursor and selects everything back to the anchor.
     fn extend_selection(&self, delta: isize) {
         let Some((rows, next)) = self.step(delta) else {
             return;
@@ -326,27 +326,6 @@ impl Launcher {
         let mut pos = self.entry.position();
         self.entry.insert_text(c, &mut pos);
         self.entry.set_position(pos);
-    }
-
-    /// `j`/`k` navigate; a quick double tap types the letter instead.
-    fn nav_key(&self, key: gdk::Key, letter: &str, delta: isize) {
-        if self.held.get() == Some(key) {
-            self.move_selection(delta);
-            return;
-        }
-        self.held.set(Some(key));
-
-        let now = glib::monotonic_time();
-        match self.last_tap.get() {
-            Some((prev, at)) if prev == key && now - at < DOUBLE_TAP_US => {
-                self.last_tap.set(None);
-                self.type_char(letter);
-            }
-            _ => {
-                self.last_tap.set(Some((key, now)));
-                self.move_selection(delta);
-            }
-        }
     }
 
     /// `v` types normally; a quick double tap opens the clipboard history.
@@ -660,16 +639,15 @@ fn build_window(app: &gtk::Application) {
                 | gdk::ModifierType::ALT_MASK
                 | gdk::ModifierType::SUPER_MASK,
         );
+        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
         match key {
             gdk::Key::Escape if l.clipboard.get() => l.close_clipboard(),
             gdk::Key::Escape => l.window.close(),
             gdk::Key::Return | gdk::Key::KP_Enter => l.activate_selected(),
+            gdk::Key::Down if shift && l.clipboard.get() => l.extend_selection(1),
+            gdk::Key::Up if shift && l.clipboard.get() => l.extend_selection(-1),
             gdk::Key::Down => l.move_selection(1),
             gdk::Key::Up => l.move_selection(-1),
-            gdk::Key::j if !modified => l.nav_key(key, "j", 1),
-            gdk::Key::k if !modified => l.nav_key(key, "k", -1),
-            gdk::Key::J if !modified && l.clipboard.get() => l.extend_selection(1),
-            gdk::Key::K if !modified && l.clipboard.get() => l.extend_selection(-1),
             gdk::Key::v if !modified && !l.clipboard.get() => l.clipboard_key(),
             // The hidden search box can't take focus, so the first character
             // is typed by hand; after that the focused entry handles typing.
