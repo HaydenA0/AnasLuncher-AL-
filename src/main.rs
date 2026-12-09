@@ -3,6 +3,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -235,7 +236,7 @@ impl Launcher {
             return;
         };
         let ctx = WidgetExt::display(&self.window).app_launch_context();
-        match app.launch(&[], Some(&ctx)) {
+        match with_silenced_stdio(|| app.launch(&[], Some(&ctx))) {
             Ok(()) => {
                 if let Some(id) = app.id() {
                     let mut history = self.history.borrow_mut();
@@ -248,6 +249,30 @@ impl Launcher {
             Err(err) => eprintln!("al: failed to launch {}: {err}", app.display_name()),
         }
         self.window.close();
+    }
+}
+
+/// Runs `f` with stdin/stdout/stderr pointed at /dev/null, so apps it spawns
+/// inherit those instead of printing into the terminal `al` was started from.
+fn with_silenced_stdio<T>(f: impl FnOnce() -> T) -> T {
+    let Ok(devnull) = fs::OpenOptions::new().read(true).write(true).open("/dev/null") else {
+        return f();
+    };
+    let fds = [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO];
+    // SAFETY: plain fd juggling on fds we own; every saved fd is restored and closed below.
+    unsafe {
+        let saved = fds.map(|fd| libc::dup(fd));
+        for fd in fds {
+            libc::dup2(devnull.as_raw_fd(), fd);
+        }
+        let result = f();
+        for (fd, saved) in fds.into_iter().zip(saved) {
+            if saved >= 0 {
+                libc::dup2(saved, fd);
+                libc::close(saved);
+            }
+        }
+        result
     }
 }
 
